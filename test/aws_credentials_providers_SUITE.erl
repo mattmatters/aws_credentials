@@ -42,6 +42,7 @@ all() ->
   , {group, web_identity_default_session_name}
   , {group, web_identity_error}
   , {group, credential_process}
+  , {group, sso_session}
   ].
 
 groups() ->
@@ -60,6 +61,7 @@ groups() ->
   , {web_identity_default_session_name, [], all_testcases()}
   , {web_identity_error, [], all_testcases()}
   , {credential_process, [], all_testcases()}
+  , {sso_session, [], all_testcases()}
   ].
 
 all_testcases() ->
@@ -85,6 +87,8 @@ init_per_group(GroupName, Config) ->
     env_precedence -> init_group(env_precedence, provider(env), env_precedence, Config);
     credential_process ->
         init_group(credential_process, provider(file), credential_process, Config);
+    sso_session ->
+        init_group(sso_session, provider(file), sso_session, Config);
     web_identity_default_session_name = GroupName ->
         init_group(GroupName, provider(web_identity), GroupName, Config);
     web_identity_error ->
@@ -137,6 +141,9 @@ assert_test(profile_env) ->
 assert_test(credential_process) ->
   Provider = provider(file),
   assert_values(?DUMMY_ACCESS_KEY2, ?DUMMY_SECRET_ACCESS_KEY2, Provider);
+assert_test(sso_session) ->
+  Provider = provider(file),
+  assert_values(?DUMMY_ACCESS_KEY, ?DUMMY_SECRET_ACCESS_KEY, Provider, <<"us-west-2">>);
 assert_test(eks) ->
   Provider = provider(eks),
   assert_values(?DUMMY_ACCESS_KEY, ?DUMMY_SECRET_ACCESS_KEY, Provider);
@@ -190,6 +197,8 @@ provider_opts(credential_env, _Config) ->
   #{credential_path => os:getenv("HOME")};
 provider_opts(credential_process, Config) ->
   #{credential_path => ?config(data_dir, Config) ++ "credential_process/"};
+provider_opts(sso_session, Config) ->
+  #{credential_path => ?config(data_dir, Config) ++ "sso_session/"};
 provider_opts(web_identity, _Config) ->
   #{role_session_name => "overridden"};
 provider_opts(_GroupName, _Config) ->
@@ -325,6 +334,14 @@ setup_provider(env_precedence, _Config) ->
             , {"AWS_SECRET_ACCESS_KEY", OldSecretAccessKey}
             ]
    };
+setup_provider(sso_session, Config) ->
+  meck:new(aws_credentials_httpc, [no_link, passthrough]),
+  meck:expect(aws_credentials_httpc, request, fun mock_httpc_request_sso/3),
+  meck:new(file, [no_link, passthrough, unstick]),
+  meck:expect(file, read_file, fun(Path) -> mock_file_read_sso(Path, Config) end),
+  #{ mocks => [aws_credentials_httpc, file]
+   , env => []
+   };
 setup_provider(_GroupName, _Config) ->
   #{ mocks => []
    , env => []
@@ -400,6 +417,23 @@ mock_httpc_request_web_identity_error(Method, {Url, Headers}, HTTPOptions, Optio
       {ok, response(400, 'web-identity-error')}
   end.
 
+mock_httpc_request_sso(get, Url, _Headers) ->
+  case string:find(Url, "portal.sso.") of
+    nomatch ->
+      meck:passthrough([get, Url, _Headers]);
+    _ ->
+      {ok, 200, body('sso-credentials'), []}
+  end.
+
+mock_file_read_sso(Path, Config) ->
+  case string:find(Path, "sso/cache/") of
+    nomatch ->
+      meck:passthrough([Path]);
+    _ ->
+      %% Return mock token data
+      {ok, <<"{\"accessToken\": \"dummy-sso-access-token\", \"expiresAt\": \"2035-09-25T23:43:56Z\"}">>}
+  end.
+
 response(BodyTag) ->
   response(200, BodyTag).
 
@@ -452,7 +486,14 @@ body('web-identity-error') ->
     "    <Message>The web identity token that was passed is expired</Message>\n"
     "  </Error>\n"
     "  <RequestId>dummy-request-id</RequestId>\n"
-    "</ErrorResponse>">>.
+    "</ErrorResponse>">>;
+body('sso-credentials') ->
+  jsx:encode(#{ <<"roleCredentials">> => #{
+      <<"accessKeyId">> => ?DUMMY_ACCESS_KEY,
+      <<"secretAccessKey">> => ?DUMMY_SECRET_ACCESS_KEY,
+      <<"sessionToken">> => <<"dummy-sso-session-token">>,
+      <<"expiration">> => 1759014236000
+  }}).
 
 maybe_put_env(Key, false) ->
   os:unsetenv(Key);

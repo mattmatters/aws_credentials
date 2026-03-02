@@ -37,15 +37,42 @@
         {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()} |
         {error, any()}.
 fetch(Options) ->
+    Desired = desired_profile(Options),
     FilePath = get_file_path(Options),
     ConfigPath = does_credentials_file_exist(FilePath, config),
-    case does_credentials_file_exist(FilePath, credentials) of
-        {error, Error} ->
-            {error, {credentials_file_does_not_exist, Error}};
-        CredentialsPath ->
-            CredFile = parse_credentials_file(CredentialsPath, Options),
-            maybe_add_region(CredFile, ConfigPath, Options)
+    AllConfigProfiles = maybe_get_config_profiles(ConfigPath),
+    ConfigProfile = maps:get(Desired, AllConfigProfiles, #{}),
+
+    case ConfigProfile of
+        #{<<"sso_session">> := SessionName} ->
+            SessionConfig = maps:get(<<"sso-session ", SessionName/binary>>, AllConfigProfiles, #{}),
+            fetch_sso(maps:merge(SessionConfig, ConfigProfile), SessionName);
+        #{<<"credential_process">> := Process} ->
+            fetch_credential_process(Process, ConfigProfile);
+        _ ->
+            CredentialPath = does_credentials_file_exist(FilePath, credentials),
+            case CredentialPath of
+                {error, Error} ->
+                    {error, {credentials_file_does_not_exist, Error}};
+                _ ->
+                    AllCredentialProfiles = maybe_get_config_profiles(CredentialPath),
+                    case maps:get(Desired, AllCredentialProfiles, undefined) of
+                        undefined ->
+                            {error, {desired_profile_not_found, Desired}};
+                        #{<<"credential_process">> := Process} ->
+                            fetch_credential_process(Process, ConfigProfile);
+                        CredentialProfile ->
+                            make_credentials(CredentialProfile, ConfigProfile)
+                    end
+            end
     end.
+
+-spec maybe_get_config_profiles({error, any()} | string()) -> {error, any()} | any().
+maybe_get_config_profiles({error, _}) -> #{};
+maybe_get_config_profiles(Path) ->
+    {ok, F} = file:read_file(Path),
+    {ok, AllProfiles} = eini:parse(F),
+    AllProfiles.
 
 -spec does_credentials_file_exist(string(), atom()) -> {error, any()} | string().
 does_credentials_file_exist({error, _} = Error, _File) -> Error;
@@ -77,20 +104,6 @@ maybe_add_home(Path) ->
         Home -> Home ++ Path
     end.
 
--spec maybe_add_region(
-        {error, any()} | {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()},
-        {error, any()} | string(),
-        aws_credentials_provider:options()
-      ) -> {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()}.
-maybe_add_region({error, _} = Error, _Config, _Options) -> Error;
-maybe_add_region(Result, {error, _Error}, _Options) -> Result;
-maybe_add_region({ok, Credentials, Expiration}, ConfigPath, Options) ->
-    case parse_config_file(ConfigPath, Options) of
-        {ok, Config} ->
-            {ok, maps:put(region, maps:get(<<"region">>, Config), Credentials), Expiration};
-        {error, _} ->
-            {ok, Credentials, Expiration}
-    end.
 
 -spec check_path_exists(string()) -> {error, 'file_not_found'} | string().
 check_path_exists(Path) ->
@@ -99,15 +112,8 @@ check_path_exists(Path) ->
       true -> Path
     end.
 
-fetch_credentials_file(Path, ConfigProfile, Options) ->
-    {ok, F} = file:read_file(Path),
-    {ok, Profiles} = eini:parse(F),
-    Desired = desired_profile(Options),
-    case maps:get(Desired, Profiles, undefined) of
-        undefined -> {error, {desired_profile_not_found, Desired}};
-        Profile -> make_credentials(Profile, ConfigProfile)
-    end.
-
+-spec fetch_credential_process(binary(), map()) ->
+        {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()}.
 fetch_credential_process(Process, ConfigProfile) ->
     Stdout = os:cmd(binary_to_list(Process)),
     CredResult = jsx:decode(iolist_to_binary(Stdout)),
@@ -121,6 +127,8 @@ fetch_credential_process(Process, ConfigProfile) ->
         end, maps:to_list(CredResult))),
     make_credentials(CredsMap, ConfigProfile).
 
+-spec make_credentials(map(), map()) ->
+        {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()}.
 make_credentials(Profile, ConfigProfile) ->
     Region = maps:get(<<"region">>, ConfigProfile, undefined),
     Creds = case maps:is_key(<<"aws_session_token">>, Profile) of
@@ -149,6 +157,9 @@ desired_profile(Options) ->
         {_, Profile} -> Profile
     end.
 
+-spec fetch_sso(map(), binary()) ->
+        {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()} |
+        {error, any()}.
 fetch_sso(Config, CacheKey) ->
     case get_sso_token(CacheKey) of
         {error, _} = Error -> Error;
@@ -162,6 +173,7 @@ fetch_sso(Config, CacheKey) ->
             end
     end.
 
+-spec get_sso_token(binary()) -> {ok, binary()} | {error, any()}.
 get_sso_token(CacheKey) ->
     case maybe_add_home("/.aws/sso/cache/") of
         {error, _} = Error -> Error;
@@ -176,13 +188,15 @@ get_sso_token(CacheKey) ->
             end
     end.
 
+-spec fetch_role_credentials(binary(), binary(), binary(), binary()) ->
+        {ok, map()} | {error, any()}.
 fetch_role_credentials(Region, AccountId, RoleName, Token) ->
-    Url = <<"https://portal.sso.", Region/binary, ".amazonaws.com/federation/credentials",
-            "?account_id=", AccountId/binary, "&role_name=", RoleName/binary>>,
+    Url = "https://portal.sso." ++ binary_to_list(Region) ++ ".amazonaws.com/federation/credentials"
+          "?account_id=" ++ binary_to_list(AccountId) ++ "&role_name=" ++ binary_to_list(RoleName),
     Headers = [{"x-amz-sso_bearer_token", binary_to_list(Token)}],
-    case httpc:request(get, {binary_to_list(Url), Headers}, [], []) of
-        {ok, {{_, 200, _}, _, Body}} ->
-            Result = jsx:decode(iolist_to_binary(Body)),
+    case aws_credentials_httpc:request(get, Url, Headers) of
+        {ok, 200, Body, _} ->
+            Result = jsx:decode(Body),
             RoleCreds = maps:get(<<"roleCredentials">>, Result),
             {ok, #{
                 <<"aws_access_key_id">> => maps:get(<<"accessKeyId">>, RoleCreds),
@@ -190,7 +204,7 @@ fetch_role_credentials(Region, AccountId, RoleName, Token) ->
                 <<"aws_session_token">> => maps:get(<<"sessionToken">>, RoleCreds),
                 <<"aws_expiration">> => maps:get(<<"expiration">>, RoleCreds)
             }};
-        {ok, {{_, Code, _}, _, Body}} ->
+        {ok, Code, Body, _} ->
             {error, {sso_api_error, Code, Body}};
         {error, Reason} ->
             {error, {sso_request_failed, Reason}}
