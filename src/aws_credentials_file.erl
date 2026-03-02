@@ -99,69 +99,46 @@ check_path_exists(Path) ->
       true -> Path
     end.
 
--spec parse_credentials_file(string(), aws_credentials_provider:options()) ->
-        {error, any()} | {ok, aws_credentials:credentials(), aws_credentials_provider:expiration()}.
-parse_credentials_file(Path, Options) ->
+fetch_credentials_file(Path, ConfigProfile, Options) ->
     {ok, F} = file:read_file(Path),
     {ok, Profiles} = eini:parse(F),
     Desired = desired_profile(Options),
-
-    case read_from_profile(Profiles, Desired) of
-        {error, _} = Error -> Error;
-        {ok, Profile} ->
-            case maps:is_key(<<"aws_session_token">>, Profile) of
-              true ->
-                  {ok, aws_credentials:make_map(?MODULE,
-                                              maps:get(<<"aws_access_key_id">>, Profile),
-                                              maps:get(<<"aws_secret_access_key">>, Profile),
-                                              maps:get(<<"aws_session_token">>, Profile)),
-                   maps:get(<<"aws_expiration">>, Profile, infinity)};
-              false ->
-                {ok, aws_credentials:make_map(?MODULE,
-                                              maps:get(<<"aws_access_key_id">>, Profile),
-                                              maps:get(<<"aws_secret_access_key">>, Profile)),
-                 infinity}
-            end
+    case maps:get(Desired, Profiles, undefined) of
+        undefined -> {error, {desired_profile_not_found, Desired}};
+        Profile -> make_credentials(Profile, ConfigProfile)
     end.
 
--spec parse_config_file(string(), aws_credentials_provider:options()) ->
-        {error, any()} | {ok, map()}.
-parse_config_file(Path, Options) ->
-    {ok, F} = file:read_file(Path),
-    {ok, Profiles} = eini:parse(F),
-    Desired = desired_profile(Options),
-    read_from_profile(Profiles, Desired).
+fetch_credential_process(Process, ConfigProfile) ->
+    Stdout = os:cmd(binary_to_list(Process)),
+    CredResult = jsx:decode(iolist_to_binary(Stdout)),
+    CredsMap = maps:from_list(lists:filtermap(
+        fun
+            ({<<"AccessKeyId">>, V}) -> {true, {<<"aws_access_key_id">>, V}};
+            ({<<"SecretAccessKey">>, V}) -> {true, {<<"aws_secret_access_key">>, V}};
+            ({<<"SessionToken">>, V}) -> {true, {<<"aws_session_token">>, V}};
+            ({<<"Expiration">>, V}) -> {true, {<<"aws_expiration">>, V}};
+            (_) -> false
+        end, maps:to_list(CredResult))),
+    make_credentials(CredsMap, ConfigProfile).
 
--spec read_from_profile(map(), binary()) -> any().
-read_from_profile(File, Profile) ->
-    case maps:get(Profile, File, undefined) of
-        undefined -> {error, {desired_profile_not_found, Profile}};
-        Map ->
-            case maps:is_key(<<"credential_process">>, Map) of
-                true ->
-                    % Source credentials with an external process
-                    % https://docs.aws.amazon.com/cli/v1/userguide/cli-configure-sourcing-external.html
-                    Process = maps:get(<<"credential_process">>, Map),
-                    Stdout = os:cmd(binary_to_list(Process)),
-                    CredResult = jsx:decode(iolist_to_binary(Stdout)),
-                    CredsMap = maps:from_list(lists:filtermap(
-                        fun
-                            ({<<"AccessKeyId">>, AKI}) ->
-                                {true, {<<"aws_access_key_id">>, AKI}};
-                            ({<<"SecretAccessKey">>, SAK}) ->
-                                {true, {<<"aws_secret_access_key">>, SAK}};
-                            ({<<"SessionToken">>, ST}) ->
-                                {true, {<<"aws_session_token">>, ST}};
-                            ({<<"Expiration">>, E}) ->
-                                {true, {<<"aws_expiration">>, E}};
-                            (_) ->
-                                false
-                        end, maps:to_list(CredResult))),
-                    {ok, maps:merge(Map, CredsMap)};
-                false ->
-                    {ok, Map}
-            end
-    end.
+make_credentials(Profile, ConfigProfile) ->
+    Region = maps:get(<<"region">>, ConfigProfile, undefined),
+    Creds = case maps:is_key(<<"aws_session_token">>, Profile) of
+        true ->
+            aws_credentials:make_map(?MODULE,
+                maps:get(<<"aws_access_key_id">>, Profile),
+                maps:get(<<"aws_secret_access_key">>, Profile),
+                maps:get(<<"aws_session_token">>, Profile));
+        false ->
+            aws_credentials:make_map(?MODULE,
+                maps:get(<<"aws_access_key_id">>, Profile),
+                maps:get(<<"aws_secret_access_key">>, Profile))
+    end,
+    CredsWithRegion = case Region of
+        undefined -> Creds;
+        _ -> maps:put(region, Region, Creds)
+    end,
+    {ok, CredsWithRegion, maps:get(<<"aws_expiration">>, Profile, infinity)}.
 
 -spec desired_profile(aws_credentials_provider:options()) -> binary().
 desired_profile(Options) ->
@@ -170,4 +147,51 @@ desired_profile(Options) ->
         {false, Profile} -> Profile;
         {AwsProfile, undefined} -> list_to_binary(AwsProfile);
         {_, Profile} -> Profile
+    end.
+
+fetch_sso(Config, CacheKey) ->
+    case get_sso_token(CacheKey) of
+        {error, _} = Error -> Error;
+        {ok, Token} ->
+            Region = maps:get(<<"sso_region">>, Config),
+            AccountId = maps:get(<<"sso_account_id">>, Config),
+            RoleName = maps:get(<<"sso_role_name">>, Config),
+            case fetch_role_credentials(Region, AccountId, RoleName, Token) of
+                {ok, Creds} -> make_credentials(Creds, Config);
+                {error, _} = Error -> Error
+            end
+    end.
+
+get_sso_token(CacheKey) ->
+    case maybe_add_home("/.aws/sso/cache/") of
+        {error, _} = Error -> Error;
+        CachePath ->
+            Hash = string:lowercase(binary:encode_hex(crypto:hash(sha, CacheKey))),
+            TokenPath = CachePath ++ Hash ++ ".json",
+            case file:read_file(TokenPath) of
+                {error, Reason} -> {error, {sso_token_not_found, TokenPath, Reason}};
+                {ok, Content} ->
+                    TokenData = jsx:decode(Content),
+                    {ok, maps:get(<<"accessToken">>, TokenData)}
+            end
+    end.
+
+fetch_role_credentials(Region, AccountId, RoleName, Token) ->
+    Url = <<"https://portal.sso.", Region/binary, ".amazonaws.com/federation/credentials",
+            "?account_id=", AccountId/binary, "&role_name=", RoleName/binary>>,
+    Headers = [{"x-amz-sso_bearer_token", binary_to_list(Token)}],
+    case httpc:request(get, {binary_to_list(Url), Headers}, [], []) of
+        {ok, {{_, 200, _}, _, Body}} ->
+            Result = jsx:decode(iolist_to_binary(Body)),
+            RoleCreds = maps:get(<<"roleCredentials">>, Result),
+            {ok, #{
+                <<"aws_access_key_id">> => maps:get(<<"accessKeyId">>, RoleCreds),
+                <<"aws_secret_access_key">> => maps:get(<<"secretAccessKey">>, RoleCreds),
+                <<"aws_session_token">> => maps:get(<<"sessionToken">>, RoleCreds),
+                <<"aws_expiration">> => maps:get(<<"expiration">>, RoleCreds)
+            }};
+        {ok, {{_, Code, _}, _, Body}} ->
+            {error, {sso_api_error, Code, Body}};
+        {error, Reason} ->
+            {error, {sso_request_failed, Reason}}
     end.
